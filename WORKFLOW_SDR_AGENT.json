@@ -1,0 +1,372 @@
+{
+  "name": "SDR Agent - Agent Commercial Autonome",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "gmail_polling_trigger",
+      "name": "Gmail - Poll New Emails",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.2,
+      "position": [100, 300],
+      "credentials": {
+        "gmailOAuth2": "gmail_credentials"
+      },
+      "settings": {
+        "includeOtherGmailHeaders": true
+      },
+      "webhookId": "gmail_trigger"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// FILTRAGE INITIAL - Anti-boucle infinie\n// ============================================\n\nconst email = $input.first().json;\nconst senderEmail = email.from?.email || '';\nconst subject = email.subject || '';\nconst headers = email.headers || {};\n\n// Liste des addresses à IGNORER (l'agent lui-même + no-reply)\nconst IGNORED_SENDERS = [\n  'no-reply@',\n  'noreply@',\n  'autoreply@',\n  'notification@',\n  'newsletter@',\n  'alert@'\n];\n\n// Email de l'agent (CELUI QUI ENVOIE LES RÉPONSES)\n// À CONFIGURER dans les variables d'environnement\nconst AGENT_EMAIL = $env.AGENT_EMAIL || 'agent@mondomaine.com';\n\n// Vérifications de sécurité\nconst isFromAgent = senderEmail.toLowerCase().includes(AGENT_EMAIL.split('@')[1]);\nconst isNoReply = IGNORED_SENDERS.some(prefix => senderEmail.toLowerCase().startsWith(prefix));\nconst isSpam = subject.toLowerCase().includes('spam') || subject.toLowerCase().includes('viagra');\nconst hasAutoReplyHeader = headers['auto-submitted'] || headers['x-autoreply'];\n\n// Filtrage : si l'un de ces drapeaux est true, on NE TRAITE PAS\nif (isFromAgent || isNoReply || isSpam || hasAutoReplyHeader) {\n  return []; // Retourne tableau vide = workflow s'arrête pour cet e-mail\n}\n\n// SI on arrive ici, c'est un e-mail valide à traiter\nreturn [{json: {...email, _filtered: true}}];"
+      },
+      "id": "filter_emails",
+      "name": "1. Filtrage Initial",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [300, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// EXTRACTION & PARSING - Préparation pour le LLM\n// ============================================\n\nconst email = $input.first().json;\nconst headers = email.headers || {};\n\n// Extraction des métadonnées critiques pour le threading\nconst messageId = headers['message-id'] || '';\nconst inReplyTo = headers['in-reply-to'] || '';\nconst references = headers['references'] || '';\nconst subject = email.subject || '';\nconst fromEmail = email.from?.email || '';\nconst fromName = email.from?.name || '';\n\n// Nettoyage du corps de l'e-mail\nlet bodyRaw = email.textPlain || email.textHtml || '';\n\n// Si c'est du HTML, on strip les tags pour avoir du texte brut\nif (email.textHtml && !email.textPlain) {\n  bodyRaw = email.textHtml\n    .replace(/<[^>]*>/g, '')\n    .replace(/&nbsp;/g, ' ')\n    .replace(/&/g, '&')\n    .replace(/</g, '<')\n    .replace(/>/g, '>')\n    .trim();\n}\n\n// Tronquer si trop long (limite LLM)\nconst MAX_BODY_LENGTH = 3000;\nconst bodyClean = bodyRaw.length > MAX_BODY_LENGTH \n  ? bodyRaw.substring(0, MAX_BODY_LENGTH) + '...[truncated]'\n  : bodyRaw;\n\n// Préparer le contexte pour le LLM\nconst llmContext = `\nE-mail entrant:\n- De: ${fromName} <${fromEmail}>\n- Sujet: ${subject}\n- Corps: ${bodyClean}\n\nRéponds à cet e-mail de manière naturelle et commerciale.\n`;\n\nreturn [{\n  json: {\n    // Métadonnées originales\n    original_subject: subject,\n    original_from_email: fromEmail,\n    original_from_name: fromName,\n    // Headers pour threading\n    message_id: messageId,\n    in_reply_to: inReplyTo,\n    references: references,\n    // Corps nettoyé\n    email_body: bodyClean,\n    // Contexte LLM\n    llm_prompt: llmContext\n  }\n}];"
+      },
+      "id": "extract_email_data",
+      "name": "2. Extraction & Parsing",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 300]
+    },
+    {
+      "parameters": {
+        "url": "={{$env.LLM_API_URL}}",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "Authorization",
+              "value": "Bearer {{$env.LLM_API_KEY}}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "model",
+              "value": "={{$env.LLM_MODEL}}"
+            },
+            {
+              "name": "messages",
+              "value": "=[{\"role\": \"system\", \"content\": \"{{$env.SYSTEM_PROMPT}}\"},{\"role\": \"user\", \"content\": \"{{$json.llm_prompt}}\"}]"
+            },
+            {
+              "name": "temperature",
+              "value": 0.7
+            },
+            {
+              "name": "response_format",
+              "value": "{\"type\": \"json_object\"}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "llm_request",
+      "name": "3. LLM - DigitalOcean (Gradient)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [700, 300],
+      "webhookId": "llm_request"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// PARSING RÉPONSE LLM - Extraction du JSON\n// ============================================\n\nconst llmResponse = $input.first().json;\n\n// La réponse du LLM peut être dans différents formats selon l'API\n// Essayer plusieurs chemins d'accès\nlet content = '';\n\nif (llmResponse.choices && llmResponse.choices[0] && llmResponse.choices[0].message) {\n  // Format OpenAI standard\n  content = llmResponse.choices[0].message.content;\n} else if (llmResponse.content) {\n  // Format alternatif\n  content = llmResponse.content;\n} else if (typeof llmResponse === 'string') {\n  // Response directement en string\n  content = llmResponse;\n}\n\n// Nettoyer le contenu (parfois le LLM ajoute des backticks)\ncontent = content.replace(/^```json\\s*/, '').replace(/```\\s*$/, '').trim();\n\nlet parsed;\ntry {\n  parsed = JSON.parse(content);\n} catch (e) {\n  // Si le JSON est invalide, on bascule en mode \"transfert_humain\"\n  parsed = {\n    action: 'transfert_humain',\n    sujet: 'Erreur parsing LLM - ' + ($json.original_subject || 'sans sujet'),\n    corps_email: 'Le LLM n\\'a pas répondu en JSON valide. Contenu brut: ' + content.substring(0, 500)\n  };\n}\n\n// Ajouter les métadonnées de l'e-mail original\nreturn [{\n  json: {\n    ...parsed,\n    original_subject: $json.original_subject,\n    original_from_email: $json.original_from_email,\n    original_from_name: $json.original_from_name,\n    message_id: $json.message_id,\n    in_reply_to: $json.in_reply_to,\n    references: $json.references\n  }\n}];"
+      },
+      "id": "parse_llm_response",
+      "name": "4. Parse Réponse LLM",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "dataType": "string",
+        "value1": "={{$json.action}}",
+        "operation": "equal",
+        "data2": "transfert_humain"
+      },
+      "id": "route_action",
+      "name": "5. Routeur - Action LLM",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1.1,
+      "position": [1100, 300],
+      "webhookId": "route_action"
+    },
+    {
+      "parameters": {
+        "url": "={{$env.SLACK_WEBHOOK_URL}}",
+        "method": "POST",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "text",
+              "value": "🚨 *ALERTE - BESOIN HUMAIN*\\n\\n*Prospect:* {{$json.original_from_name}} <{{$json.original_from_email}}>\\n*Sujet:* {{$json.original_subject}}\\n\\n*Raison:* {{$json.corps_email}}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "alert_human",
+      "name": "6a. Alerte Humain (Slack)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1300, 150]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// CALCUL DÉLAI HUMAIN - 4 à 12 minutes aléatoire\n// ============================================\n\n// Générer un délai entre 4 et 12 minutes (240-720 secondes)\nconst minDelay = 4 * 60; // 240 secondes\nconst maxDelay = 12 * 60; // 720 secondes\nconst randomDelay = Math.floor(Math.random() * (maxDelay - minDelay + 1)) + minDelay;\n\nreturn [{\n  json: {\n    wait_seconds: randomDelay,\n    wait_minutes: Math.floor(randomDelay / 60)\n  }\n}];"
+      },
+      "id": "calculate_human_delay",
+      "name": "6b. Calcul Délai Humain",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1300, 450]
+    },
+    {
+      "parameters": {
+        "amount": "={{$json.wait_seconds}}",
+        "unit": "seconds"
+      },
+      "id": "wait_human_delay",
+      "name": "7. Délai Humain (Wait)",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1,
+      "position": [1500, 450]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// CONSTRUCTION EMAIL BREVO - Avec Threading\n// ============================================\n\nconst email = $input.first().json;\n\n// Préparer les headers pour le threading\nconst subject = email.sujet || email.original_subject;\nconst inReplyTo = email.in_reply_to || '';\nconst references = email.references || email.in_reply_to || '';\n\n// Générer un nouveau Message-ID unique\nconst newMessageId = '<' + Date.now() + '.' + Math.random().toString(36).substring(2) + '@' + ($env.BREVO_DOMAIN || 'mondomaine.com') + '>';\n\n// Préparer le email pour Brevo API v3\nconst brevoPayload = {\n  sender: {\n    email: $env.AGENT_EMAIL || 'agent@mondomaine.com',\n    name: $env.AGENT_NAME || 'Mon Nom'\n  },\n  to: [\n    {\n      email: email.original_from_email,\n      name: email.original_from_name || email.original_from_email\n    }\n  ],\n  // Ajouter le BCC pour supervision\n  bcc: [\n    {\n      email: $env.ADMIN_EMAIL,\n      name: 'Admin - Supervision'\n    }\n  ],\n  subject: subject,\n  htmlContent: '<html><body><p>' + (email.corps_email || '').replace(/\\n/g, '<br>') + '</p></body></html>',\n  textContent: email.corps_email || '',\n  // Headers personnalisés pour threading\n  headers: {\n    'Message-ID': newMessageId,\n    'In-Reply-To': inReplyTo,\n    'References': references,\n    'X-Priority': '3',\n    'X-Mailer': 'Agent SDR v1.0'\n  }\n};\n\nreturn [{\n  json: brevoPayload\n}];"
+      },
+      "id": "build_brevo_email",
+      "name": "8. Construction Email Brevo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1700, 450]
+    },
+    {
+      "parameters": {
+        "url": "https://api.brevo.com/v3/smtp/email",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "api-key",
+              "value": "={{$env.BREVO_API_KEY}}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "sender",
+              "value": "={{$json.sender}}"
+            },
+            {
+              "name": "to",
+              "value": "={{$json.to}}"
+            },
+            {
+              "name": "bcc",
+              "value": "={{$json.bcc}}"
+            },
+            {
+              "name": "subject",
+              "value": "={{$json.subject}}"
+            },
+            {
+              "name": "htmlContent",
+              "value": "={{$json.htmlContent}}"
+            },
+            {
+              "name": "textContent",
+              "value": "={{$json.textContent}}"
+            },
+            {
+              "name": "headers",
+              "value": "={{$json.headers}}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "send_brevo_email",
+      "name": "9. Envoi Brevo API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1900, 450],
+      "webhookId": "brevo_send"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// LOG DE SUCCÈS\n// ============================================\n\nconst result = $input.first().json;\n\n// Logging pour audit\nconsole.log('=== EMAIL ENVOYÉ AVEC SUCCÈS ===');\nconsole.log('Message ID:', result.messageId);\nconsole.log('To:', $json.original_from_email);\nconsole.log('Sujet:', $json.sujet);\n\nreturn [{json: {success: true, message_id: result.messageId}}];"
+      },
+      "id": "success_log",
+      "name": "10. Succès - Log",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2100, 450]
+    }
+  ],
+  "connections": {
+    "Gmail - Poll New Emails": {
+      "main": [
+        [
+          {
+            "node": "1. Filtrage Initial",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "1. Filtrage Initial": {
+      "main": [
+        [
+          {
+            "node": "2. Extraction & Parsing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "2. Extraction & Parsing": {
+      "main": [
+        [
+          {
+            "node": "3. LLM - DigitalOcean (Gradient)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "3. LLM - DigitalOcean (Gradient)": {
+      "main": [
+        [
+          {
+            "node": "4. Parse Réponse LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "4. Parse Réponse LLM": {
+      "main": [
+        [
+          {
+            "node": "5. Routeur - Action LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "5. Routeur - Action LLM": {
+      "main": [
+        [
+          {
+            "node": "6a. Alerte Humain (Slack)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "6b. Calcul Délai Humain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "6b. Calcul Délai Humain": {
+      "main": [
+        [
+          {
+            "node": "7. Délai Humain (Wait)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "7. Délai Humain (Wait)": {
+      "main": [
+        [
+          {
+            "node": "8. Construction Email Brevo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "8. Construction Email Brevo": {
+      "main": [
+        [
+          {
+            "node": "9. Envoi Brevo API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "9. Envoi Brevo API": {
+      "main": [
+        [
+          {
+            "node": "10. Succès - Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [],
+  "triggerCount": 1,
+  "updatedAt": "2026-04-25T22:00:00.000Z",
+  "versionId": "1"
+}

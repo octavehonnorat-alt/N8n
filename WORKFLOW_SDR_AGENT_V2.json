@@ -1,0 +1,447 @@
+{
+  "name": "SDR Agent V2 - Agent Commercial Autonome Avancé",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "gmail_polling_trigger",
+      "name": "📧 Trigger: Gmail Poll",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.2,
+      "position": [100, 300],
+      "credentials": {
+        "gmailOAuth2": "gmail_credentials"
+      },
+      "settings": {
+        "includeOtherGmailHeaders": true
+      },
+      "webhookId": "gmail_trigger"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// CHAPITRE 1: FILTRAGE INITIAL - Anti-boucle infinie\n// ============================================\n\nconst email = $input.first().json;\nconst senderEmail = email.from?.email || '';\nconst subject = email.subject || '';\nconst headers = email.headers || {};\n\n// Liste des addresses à IGNORER (l'agent lui-même + no-reply)\nconst IGNORED_SENDERS = [\n  'no-reply@',\n  'noreply@',\n  'autoreply@',\n  'notification@',\n  'newsletter@',\n  'alert@',\n  'bounce@',\n  'mailer-daemon@'\n];\n\n// Email de l'agent (CELUI QUI ENVOIE LES RÉPONSES)\nconst AGENT_EMAIL = $env.AGENT_EMAIL || 'agent@mondomaine.com';\n\n// Vérifications de sécurité anti-boucle\nconst isFromAgent = senderEmail.toLowerCase().includes(AGENT_EMAIL.split('@')[1]);\nconst isNoReply = IGNORED_SENDERS.some(prefix => senderEmail.toLowerCase().startsWith(prefix));\nconst isSpam = subject.toLowerCase().includes('spam') || subject.toLowerCase().includes('viagra') || subject.toLowerCase().includes('casino');\nconst hasAutoReplyHeader = headers['auto-submitted'] || headers['x-autoreply'];\n\n// Vérifier si c'est un email interne (même domaine)\nconst agentDomain = AGENT_EMAIL.split('@')[1];\nconst isInternalEmail = senderEmail.toLowerCase().includes(agentDomain);\n\n// Filtrage : si l'un de ces drapeaux est true, on NE TRAITE PAS\nif (isFromAgent || isNoReply || isSpam || hasAutoReplyHeader || isInternalEmail) {\n  return [];\n}\n\n// SI on arrive ici, c'est un e-mail valide à traiter\nreturn [{json: {...email, _filtered: true, _received_at: new Date().toISOString()}}];"
+      },
+      "id": "filter_emails",
+      "name": "1. Filtrage Initial",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [300, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// CHAPITRE 2: EXTRACTION & PARSING - Intelligence Email\n// ============================================\n\nconst email = $input.first().json;\nconst headers = email.headers || {};\n\n// Extraction des métadonnées critiques pour le threading\nconst messageId = headers['message-id'] || '';\nconst inReplyTo = headers['in-reply-to'] || '';\nconst references = headers['references'] || '';\nconst subject = email.subject || '';\nconst fromEmail = email.from?.email || '';\nconst fromName = email.from?.name || '';\n\n// Détecter si c'est une réponse ou un nouvel email\nconst isReply = inReplyTo || references || subject.toLowerCase().startsWith('re:');\n\n// Nettoyage du corps de l'e-mail\nlet bodyRaw = email.textPlain || email.textHtml || '';\n\n// Si c'est du HTML, on strip les tags\nif (email.textHtml && !email.textPlain) {\n  bodyRaw = email.textHtml\n    .replace(/<[^>]*>/g, '')\n    .replace(/&nbsp;/g, ' ')\n    .replace(/&/g, '&')\n    .replace(/</g, '<')\n    .replace(/>/g, '>')\n    .trim();\n}\n\n// Tronquer si trop long (limite LLM)\nconst MAX_BODY_LENGTH = 4000;\nconst bodyClean = bodyRaw.length > MAX_BODY_LENGTH \n  ? bodyRaw.substring(0, MAX_BODY_LENGTH) + '...[truncated]'\n  : bodyRaw;\n\n// Extraction du domaine pour enrichissement\nconst domain = fromEmail.includes('@') ? fromEmail.split('@')[1] : '';\n\nreturn [{\n  json: {\n    // Métadonnées originales\n    original_subject: subject,\n    original_from_email: fromEmail,\n    original_from_name: fromName,\n    original_domain: domain,\n    // Headers pour threading\n    message_id: messageId,\n    in_reply_to: inReplyTo,\n    references: references,\n    is_reply: isReply,\n    // Corps nettoyé\n    email_body: bodyClean,\n    // Timestamps\n    received_at: email._received_at\n  }\n}];"
+      },
+      "id": "extract_email_data",
+      "name": "2. Extraction & Parsing",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// CHAPITRE 3: SKILL ROUTING - Intelligence de routing\n// ============================================\n\nconst email = $input.first().json;\nconst body = (email.email_body || '').toLowerCase();\nconst subject = (email.original_subject || '').toLowerCase();\n\n// ============================================\n// SKILL 1: DÉTECTION DE L'INTENT\n// ============================================\n\nconst intents = {\n  DEMANDE_RDV: ['rdv', 'rendez-vous', 'appel', 'demo', 'démo', 'meeting', 'call', 'discuss', 'parler', '15 min', '30 min', 'appeler', 'discuter'],\n  DEMANDE_PRIX: ['prix', 'tarif', 'cost', 'Combien', 'budget', 'devis', 'facture', 'payer', 'licence', 'abonnement'],\n  QUESTION_TECH: ['api', 'intégration', 'webhook', 'documentation', 'tech', 'technique', 'développeur', 'code', 'setup', 'installation'],\n  DEMANDE_INFO: ['comment', 'pourquoi', 'qu-est ce', 'c est quoi', 'information', 'details', 'en savoir plus'],\n  OBJECTION: ['trop cher', 'pas interéssé', 'pas le temps', 'trop complexe', 'on utilise déjà', 'concurrence', 'no thanks'],\n  SPAM_SUSPECT: ['click here', 'act now', 'urgent', 'winner', 'lottery', 'bitcoin', 'crypto']\n};\n\n// Scoring des intents\nlet intentScores = {};\nfor (const [intent, keywords] of Object.entries(intents)) {\n  intentScores[intent] = keywords.filter(kw => body.includes(kw) || subject.includes(kw)).length;\n}\n\n// Intent principal\nconst detectedIntent = Object.entries(intentScores).reduce((a, b) => a[1] > b[1] ? a : b, ['', 0]);\n\n// ============================================\n// SKILL 2: QUALIFICATION BANT\n// ============================================\n\nlet bantScore = 0;\nlet bantDetails = {\n  budget: false,\n  authority: false,\n  need: false,\n  timeline: false\n};\n\n// Budget indicators\nif (body.includes('budget') || body.includes('tarif') || body.includes('prix') || body.includes('millier') || body.includes('milllion')) {\n  bantScore += 25;\n  bantDetails.budget = true;\n}\n\n// Authority indicators\nconst authorityWords = ['ceo', 'directeur', 'manager', 'chef', 'responsable', 'decision', 'décision'];\nif (authorityWords.some(w => body.includes(w))) {\n  bantScore += 25;\n  bantDetails.authority = true;\n}\n\n// Need indicators\nconst needWords = ['urgent', 'besoin', 'projet', 'problème', 'issue', 'difficulty', 'challenge'];\nif (needWords.some(w => body.includes(w))) {\n  bantScore += 25;\n  bantDetails.need = true;\n}\n\n// Timeline indicators\nconst timelineWords = ['urgent', 'asap', '快速', 'this week', 'this month', 'deadline', 'bientôt', 'vite'];\nif (timelineWords.some(w => body.includes(w))) {\n  bantScore += 25;\n  bantDetails.timeline = true;\n}\n\n// ============================================\n// SKILL 3: DÉTECTION URGENCE\n// ============================================\n\nlet urgencyLevel = 'normal';\nconst urgencyKeywords = ['urgent', 'asap', 'emergency', 'critique', 'important', 'today', 'aujourd\\'hui'];\nif (urgencyKeywords.some(w => body.includes(w) || subject.includes(w))) {\n  urgencyLevel = 'high';\n}\n\n// ============================================\n// SKILL 4: DÉTECTION LANGUE\n// ============================================\n\nlet detectedLanguage = 'fr';\nif (body.includes('hello') || body.includes('hi') || body.includes('thanks') || body.includes('regards')) {\n  detectedLanguage = 'en';\n}\nif (body.includes('hola') || body.includes('gracias')) {\n  detectedLanguage = 'es';\n}\n\n// ============================================\n// RÉSULTAT DU ROUTING\n// ============================================\n\nreturn [{\n  json: {\n    ...email,\n    // Intent\n    detected_intent: detectedIntent[0],\n    intent_confidence: detectedIntent[1],\n    all_intent_scores: intentScores,\n    // Qualification BANT\n    bant_score: bantScore,\n    bant_details: bantDetails,\n    qualification_level: bantScore >= 75 ? 'HOT' : bantScore >= 50 ? 'WARM' : 'COLD',\n    // Urgence\n    urgency_level: urgencyLevel,\n    // Langue\n    detected_language: detectedLanguage,\n    // Routing decision\n    routing_decision: detectedIntent[0] === 'DEMANDE_PRIX' || detectedIntent[0] === 'QUESTION_TECH' ? 'human' : 'llm'\n  }\n}];"
+      },
+      "id": "skill_routing",
+      "name": "3. Skill Routing (Intent+BANT)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [700, 300]
+    },
+    {
+      "parameters": {
+        "dataType": "string",
+        "value1": "={{$json.routing_decision}}",
+        "operation": "equal",
+        "data2": "human"
+      },
+      "id": "route_to_human",
+      "name": "4. Routeur vers Humain",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1.1,
+      "position": [900, 300],
+      "webhookId": "route_human"
+    },
+    {
+      "parameters": {
+        "url": "={{$env.SLACK_WEBHOOK_URL}}",
+        "method": "POST",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "text",
+              "value": "🚨 *ALERTE QUALIFIÉE - BESOIN HUMAIN*\n\n*Prospect:* {{$json.original_from_name}} <{{$json.original_from_email}}>\n*Entreprise:* {{$json.original_domain}}\n*Intent:* {{$json.detected_intent}}\n*BANT Score:* {{$json.bant_score}}/100 ({{$json.qualification_level}})\n*Urgence:* {{$json.urgency_level}}\n\n*Sujet:* {{$json.original_subject}}\n\n*Corps:* {{$json.email_body}}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "alert_slack_qualified",
+      "name": "4a. Alerte Slack Qualifiée",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1100, 150]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// CONSTRUCTION PROMPT LLM AVEC SKILLS\n// ============================================\n\nconst email = $input.first().json;\n\n// Construire le contexte avec les skills détectés\nconst skillsContext = `\n=== CONTEXTE QUALIFICATION ===\n- Intent détecté: ${email.detected_intent} (confiance: ${email.intent_confidence})\n- Score BANT: ${email.bant_score}/100 (${email.qualification_level})\n- Niveau d'urgence: ${email.urgency_level}\n- C'est une réponse: ${email.is_reply ? 'OUI' : 'NON'}\n- Langue: ${email.detected_language}\n\n=== DÉTAILS BANT ===\n- Budget identifié: ${email.bant_details.budget ? '✓' : '✗'}\n- Authority identifiée: ${email.bant_details.authority ? '✓' : '✗'}\n- Besoin identifié: ${email.bant_details.need ? '✓' : '✗'}\n- Timeline identifiée: ${email.bant_details.timeline ? '✓' : '✗'}\n`;\n\n// Ajouter le contexte spécifique selon l'intent\nlet intentContext = '';\nswitch(email.detected_intent) {\n  case 'DEMANDE_PRIX':\n    intentContext = '\\n⚠️ INTENT: Demande de prix - Si pas de tarif précis, transférer vers humain\\n';\n    break;\n  case 'QUESTION_TECH':\n    intentContext = '\\n⚠️ INTENT: Question technique - Si trop pointue, transférer vers humain\\n';\n    break;\n  case 'OBJECTION':\n    intentContext = '\\n⚠️ INTENT: Objection - Gérer avec empathy et proposer une alternative\\n';\n    break;\n  case 'DEMANDE_RDV':\n    intentContext = '\\n✅ INTENT: Demande de RDV - Priorité haute, proposer des créneaux concrets\\n';\n    break;\n}\n\n// Format du prompt selon la langue\nconst lang = email.detected_language || 'fr';\nconst greeting = lang === 'en' ? 'Hello' : lang === 'es' ? 'Hola' : 'Bonjour';\n\nconst llmPrompt = `${skillsContext}${intentContext}\n\n=== EMAIL ENTRANT ===\nDe: ${email.original_from_name} <${email.original_from_email}>\nSujet: ${email.original_subject}\nCorps: ${email.email_body}\n\n=== INSTRUCTIONS ===\n${greeting}, réponds à cet email de manière naturelle et commerciale.\n- Maximum 5 phrases\n- Pas de markdown, pas de listes\n- Termine toujours par un call-to-action concret\n- Utilise le contexte de qualification pour personnaliser la réponse\n- Si intent = DEMANDE_PRIX et pas de tarif précis, action = transfert_humain\n`;\n\nreturn [{\n  json: {\n    ...email,\n    llm_prompt: llmPrompt,\n    system_prompt_key: 'skill_based_response'\n  }\n}];"
+      },
+      "id": "build_llm_prompt",
+      "name": "5. Build Prompt avec Skills",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, 450]
+    },
+    {
+      "parameters": {
+        "url": "={{$env.LLM_API_URL}}",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "Authorization",
+              "value": "Bearer {{$env.LLM_API_KEY}}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "model",
+              "value": "={{$env.LLM_MODEL}}"
+            },
+            {
+              "name": "messages",
+              "value": "=[{\"role\": \"system\", \"content\": \"{{$env.SYSTEM_PROMPT_V2}}\"},{\"role\": \"user\", \"content\": \"{{$json.llm_prompt}}\"}]"
+            },
+            {
+              "name": "temperature",
+              "value": 0.7
+            },
+            {
+              "name": "max_tokens",
+              "value": 500
+            },
+            {
+              "name": "response_format",
+              "value": "{\"type\": \"json_object\"}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "llm_request",
+      "name": "6. LLM - Génération Réponse",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1300, 450],
+      "webhookId": "llm_request"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// PARSING RÉPONSE LLM\n// ============================================\n\nconst llmResponse = $input.first().json;\n\n// Extraire le contenu selon le format de réponse\nlet content = '';\n\nif (llmResponse.choices && llmResponse.choices[0] && llmResponse.choices[0].message) {\n  content = llmResponse.choices[0].message.content;\n} else if (llmResponse.content) {\n  content = llmResponse.content;\n} else if (typeof llmResponse === 'string') {\n  content = llmResponse;\n}\n\n// Nettoyer le contenu\ncontent = content.replace(/^```json\\s*/, '').replace(/```\\s*$/, '').trim();\n\nlet parsed;\ntry {\n  parsed = JSON.parse(content);\n} catch (e) {\n  // Fallback si JSON invalide\n  parsed = {\n    action: 'repondre',\n    sujet: 'Re: ' + ($json.original_subject || 'Votre message'),\n    corps_email: content.substring(0, 500)\n  };\n}\n\n// Ajouter les métadonnées\nreturn [{\n  json: {\n    ...parsed,\n    // Métadonnées email\n    original_subject: $json.original_subject,\n    original_from_email: $json.original_from_email,\n    original_from_name: $json.original_from_name,\n    original_domain: $json.original_domain,\n    // Threading\n    message_id: $json.message_id,\n    in_reply_to: $json.in_reply_to,\n    references: $json.references,\n    // Skills\n    detected_intent: $json.detected_intent,\n    bant_score: $json.bant_score,\n    qualification_level: $json.qualification_level,\n    urgency_level: $json.urgency_level\n  }\n}];"
+      },
+      "id": "parse_llm_response",
+      "name": "7. Parse Réponse LLM",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1500, 450]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// VALIDATION RÉPONSE LLM\n// ============================================\n\nconst response = $input.first().json;\n\n// Valider que la réponse est acceptable\nconst issues = [];\n\n// Vérifier le sujet\nif (!response.sujet || response.sujet.length < 3) {\n  issues.push('sujet_vide');\n}\n\n// Vérifier le corps\nif (!response.corps_email || response.corps_email.length < 10) {\n  issues.push('corps_vide');\n}\n\n// Vérifier les mots interdits (détection IA)\nconst forbiddenWords = ['je reste à votre disposition', 'c\\'est avec plaisir', 'en espérant', 'n\\'hésitez pas'];\nconst hasForbidden = forbiddenWords.some(w => response.corps_email.toLowerCase().includes(w));\nif (hasForbidden) {\n  issues.push('mots_interdits');\n}\n\n// Ajouter les résultats de validation\nreturn [{\n  json: {\n    ...response,\n    validation_issues: issues,\n    needs_review: issues.length > 0,\n    can_send: issues.length === 0\n  }\n}];"
+      },
+      "id": "validate_response",
+      "name": "8. Validation Réponse",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1700, 450]
+    },
+    {
+      "parameters": {
+        "dataType": "boolean",
+        "operation": "isTrue",
+        "value1": "={{$json.can_send}}"
+      },
+      "id": "route_validation",
+      "name": "9. Routeur Validation",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1.1,
+      "position": [1900, 450]
+    },
+    {
+      "parameters": {
+        "url": "={{$env.SLACK_WEBHOOK_URL}}",
+        "method": "POST",
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "text",
+              "value": "⚠️ *VALIDATION LLM - Revue nécessaire*\n\n*Prospect:* {{$json.original_from_name}}\n*Intent:* {{$json.detected_intent}}\n*Problèmes:* {{$json.validation_issues}}\n\n*Sujet proposé:* {{$json.sujet}}\n*Corps:* {{$json.corps_email}}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "alert_validation_issue",
+      "name": "9a. Alerte Revue Nécessaire",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2100, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// CHAPITRE: CONSTRUCTION EMAIL BREVO\n// ============================================\n\nconst email = $input.first().json;\n\n// Préparer les headers pour le threading\nconst subject = email.sujet || email.original_subject;\nconst inReplyTo = email.in_reply_to || '';\nconst references = email.references || email.in_reply_to || '';\n\n// Générer un nouveau Message-ID unique\nconst newMessageId = '<' + Date.now() + '.' + Math.random().toString(36).substring(2) + '@' + ($env.BREVO_DOMAIN || 'mondomaine.com') + '>';\n\n// Ajouter le BCC pour les leads qualifiés HOT\nconst bccRecipients = [];\nif (email.qualification_level === 'HOT' && $env.ADMIN_EMAIL) {\n  bccRecipients.push({\n    email: $env.ADMIN_EMAIL,\n    name: 'Admin - Lead HOT'\n  });\n}\n\n// Préparer le email pour Brevo API v3\nconst brevoPayload = {\n  sender: {\n    email: $env.AGENT_EMAIL || 'agent@mondomaine.com',\n    name: $env.AGENT_NAME || 'Mon Nom'\n  },\n  to: [\n    {\n      email: email.original_from_email,\n      name: email.original_from_name || email.original_from_email\n    }\n  ],\n  // BCC conditionnel\n  ...(bccRecipients.length > 0 && { bcc: bccRecipients }),\n  subject: subject,\n  htmlContent: '<html><body><p>' + (email.corps_email || '').replace(/\\n/g, '<br>') + '</p></body></html>',\n  textContent: email.corps_email || '',\n  // Headers pour threading et tracking\n  headers: {\n    'Message-ID': newMessageId,\n    'In-Reply-To': inReplyTo,\n    'References': references,\n    'X-Priority': email.urgency_level === 'high' ? '1' : '3',\n    'X-Mailer': 'Agent SDR v2.0',\n    'X-Qualification-Level': email.qualification_level || 'UNKNOWN',\n    'X-Intent': email.detected_intent || 'UNKNOWN'\n  }\n};\n\nreturn [{\n  json: brevoPayload\n}];"
+      },
+      "id": "build_brevo_email",
+      "name": "10. Construction Email Brevo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2100, 600]
+    },
+    {
+      "parameters": {
+        "url": "https://api.brevo.com/v3/smtp/email",
+        "method": "POST",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "api-key",
+              "value": "={{$env.BREVO_API_KEY}}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "sender",
+              "value": "={{$json.sender}}"
+            },
+            {
+              "name": "to",
+              "value": "={{$json.to}}"
+            },
+            {
+              "name": "bcc",
+              "value": "={{$json.bcc}}"
+            },
+            {
+              "name": "subject",
+              "value": "={{$json.subject}}"
+            },
+            {
+              "name": "htmlContent",
+              "value": "={{$json.htmlContent}}"
+            },
+            {
+              "name": "textContent",
+              "value": "={{$json.textContent}}"
+            },
+            {
+              "name": "headers",
+              "value": "={{$json.headers}}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "send_brevo_email",
+      "name": "11. Envoi Brevo API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2300, 600],
+      "webhookId": "brevo_send"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================\n// LOG DE SUCCÈS AVEC MÉTADONNÉES\n// ============================================\n\nconst result = $input.first().json;\n\n// Logging complet pour analytics\nconst logData = {\n  timestamp: new Date().toISOString(),\n  message_id: result.messageId,\n  to: $json.original_from_email,\n  subject: $json.sujet,\n  intent: $json.detected_intent,\n  bant_score: $json.bant_score,\n  qualification: $json.qualification_level,\n  urgency: $json.urgency_level,\n  is_reply: $json.is_reply\n};\n\nconsole.log('=== EMAIL ENVOYÉ AVEC SUCCÈS ===');\nconsole.log(JSON.stringify(logData, null, 2));\n\nreturn [{\n  json: {\n    success: true,\n    message_id: result.messageId,\n    ...logData\n  }\n}];"
+      },
+      "id": "success_log",
+      "name": "12. Succès - Log",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2500, 600]
+    }
+  ],
+  "connections": {
+    "📧 Trigger: Gmail Poll": {
+      "main": [
+        [
+          {
+            "node": "1. Filtrage Initial",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "1. Filtrage Initial": {
+      "main": [
+        [
+          {
+            "node": "2. Extraction & Parsing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "2. Extraction & Parsing": {
+      "main": [
+        [
+          {
+            "node": "3. Skill Routing (Intent+BANT)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "3. Skill Routing (Intent+BANT)": {
+      "main": [
+        [
+          {
+            "node": "4. Routeur vers Humain",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "4. Routeur vers Humain": {
+      "main": [
+        [
+          {
+            "node": "4a. Alerte Slack Qualifiée",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "5. Build Prompt avec Skills",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "5. Build Prompt avec Skills": {
+      "main": [
+        [
+          {
+            "node": "6. LLM - Génération Réponse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "6. LLM - Génération Réponse": {
+      "main": [
+        [
+          {
+            "node": "7. Parse Réponse LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "7. Parse Réponse LLM": {
+      "main": [
+        [
+          {
+            "node": "8. Validation Réponse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "8. Validation Réponse": {
+      "main": [
+        [
+          {
+            "node": "9. Routeur Validation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "9. Routeur Validation": {
+      "main": [
+        [
+          {
+            "node": "9a. Alerte Revue Nécessaire",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "10. Construction Email Brevo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "10. Construction Email Brevo": {
+      "main": [
+        [
+          {
+            "node": "11. Envoi Brevo API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "11. Envoi Brevo API": {
+      "main": [
+        [
+          {
+            "node": "12. Succès - Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": ["SDR", "Agent", "Commercial", "Email", "LLM"],
+  "triggerCount": 1,
+  "updatedAt": "2026-04-25T22:15:00.000Z",
+  "versionId": "2"
+}
